@@ -1,5 +1,5 @@
 seed: 42
-run_name: mecsafnet_tiny_l4s
+run_name: mecsafnet_tiny_l4s_uda
 output_dir: /content/drive/MyDrive/mecsafnet_runs   # run dir = output_dir/run_name
 
 data:
@@ -12,8 +12,16 @@ data:
   num_bands: 14                    # B1-B12 Sentinel-2, B13 slope, B14 DEM (order kept)
   use_blacklist: true              # applied to the train split only
   blacklist_file: blacklist.txt    # relative to data root
-  norm_stats_file: null            # null -> compute on train (after blacklist), save to run dir
-  augment: true                    # random H/V flips + 90-degree rotations (train only)
+  norm_mode: per_split             # train = train stats for every split; per_split = each split's own image stats (separated normalisation)
+  norm_stats_file: null            # null -> compute train stats (after blacklist); else a JSON file used as train stats
+  input_size: 256                  # scale promotion: patches upsampled to this size (multiple of 128); 128 = off
+  augment: true                    # random H/V flips + 90-degree rotations (train + pseudo-labelled target)
+  spectral_aug: true               # radiometric jitter on the first spectral_bands channels only (needs augment)
+  spectral_bands: 12               # B1-B12 jittered; slope/DEM untouched
+  spectral_prob: 0.8               # probability of applying the jitter to a patch
+  spectral_gain: 0.1               # per-band gain U(1-g, 1+g) (normalised units)
+  spectral_shift: 0.1              # per-band additive shift U(-s, s) (normalised units)
+  spectral_noise: 0.02             # Gaussian pixel noise std (normalised units)
   num_workers: 2
 
 model:
@@ -22,15 +30,17 @@ model:
   branch_channels: [12, 2]         # x[:, 0:12] -> branch 1, x[:, 12:14] -> branch 2
   rgb_indices: [3, 2, 1]           # B4/B3/B2 get pretrained R/G/B stem kernels; null = mean only
   pretrained: true
+  adabn: true                      # re-estimate BatchNorm stats on each evaluated / pseudo-labelled split (labels unused)
 
-loss:
-  name: bce_dice                   # 0.3 * BCE(one-hot sigmoid) + 0.7 * batch Dice(sigmoid landslide)
-  bce_weight: 0.3
-  dice_weight: 0.7
+loss:                              # bce * OHEM(soft BCE) + dice * Dice + lovasz * Lovasz-Softmax
+  bce_weight: 0.3                  # one-hot sigmoid BCE (soft targets for pseudo-labels)
+  dice_weight: 0.0                 # batch soft Dice on sigmoid(landslide logit); baseline 0.7
+  lovasz_weight: 0.7               # Lovasz-Softmax over present classes
+  ohem_ratio: 0.25                 # fraction of hardest valid pixels kept in BCE; 1.0 = no OHEM
   dice_smooth: 1.0
   positive_class: 1
 
-train:
+train:                             # round 0 (supervised)
   epochs: 50
   batch_size: 16
   lr: 1.0e-4
@@ -39,5 +49,17 @@ train:
   min_lr: 1.0e-6
   amp: true
   grad_clip: 1.0                   # null to disable
-  selection_metric: landslide_f1   # best.pt = max of this on val
+  selection_metric: landslide_f1   # best.pt = max of this on val (every round)
   deterministic: false
+
+pseudo:                            # progressive pseudo-label refinement (rounds 1..rounds)
+  enabled: true
+  rounds: 3                        # refinement rounds after round 0
+  target_splits: [val, test]       # unlabelled splits that receive pseudo-labels (masks never read)
+  threshold: 0.7                   # pixel kept if predicted-class probability >= threshold, else ignored
+  soft_labels: true                # soft BCE targets = predicted probability; false = hard 0/1
+  epochs: 20                       # epochs per refinement round
+  lr: 5.0e-5                       # peak lr per refinement round (same warmup / cosine / min_lr)
+  init: previous                   # previous = fine-tune previous round's best.pt; pretrained = fresh ImageNet init
+  target_batch_size: 8             # target batch added to every source step
+  target_weight: 1.0               # weight of the target loss

@@ -5,7 +5,10 @@ Example (Colab)::
     python test.py --checkpoint /content/drive/MyDrive/mecsafnet_runs/mecsafnet_tiny_l4s/best.pt \
         --split test --data-root /content/Landslide4Sense
 
-Uses the config and train-split normalisation statistics stored in the checkpoint.
+Uses the config and normalisation statistics stored in the checkpoint
+(``data.norm_mode``: train statistics, or the split's own statistics for
+``per_split``), the same scale promotion (``data.input_size``) and, when
+``model.adabn`` is on, BatchNorm statistics re-estimated on the split's images.
 No blacklist filtering is applied during evaluation. Metrics are printed and
 written to ``<checkpoint dir>/metrics_<split>.json`` (or ``--output``).
 """
@@ -19,8 +22,8 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from landslide.data import Landslide4SenseDataset, find_dataset_root
-from landslide.engine import build_loss, build_model, evaluate
+from landslide.data import Landslide4SenseDataset, find_dataset_root, norm_stats_for_split
+from landslide.engine import build_loss, build_model, evaluate, validate_input_size
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,12 +48,14 @@ def main() -> None:
     num_bands = int(data_cfg.get("num_bands", 14))
 
     root = find_dataset_root(args.data_root or data_cfg["root"])
+    image_key = data_cfg.get("image_key", "img")
+    norm_stats = norm_stats_for_split(checkpoint["norm_stats"], args.split, root, image_key, num_bands)
     dataset = Landslide4SenseDataset(
         root,
         args.split,
-        norm_stats=checkpoint["norm_stats"],
+        norm_stats=norm_stats,
         augment=False,
-        image_key=data_cfg.get("image_key", "img"),
+        image_key=image_key,
         mask_key=data_cfg.get("mask_key", "mask"),
         num_bands=num_bands,
     )
@@ -73,6 +78,8 @@ def main() -> None:
         int(model_cfg["num_classes"]),
         int(cfg["loss"].get("positive_class", 1)),
         amp=bool(train_cfg.get("amp", True)),
+        input_size=validate_input_size(data_cfg.get("input_size", 128)),
+        adabn=bool(model_cfg.get("adabn", False)),
     )
     results.update(
         {
@@ -80,6 +87,8 @@ def main() -> None:
             "num_patches": len(dataset),
             "checkpoint": str(checkpoint_path),
             "checkpoint_epoch": int(checkpoint["epoch"]),
+            "checkpoint_round": int(checkpoint.get("round", 0)),
+            "norm_mode": checkpoint["norm_stats"].get("mode", "train"),
             "data_root": str(root),
         }
     )

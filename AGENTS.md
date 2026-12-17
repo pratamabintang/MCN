@@ -10,9 +10,9 @@ This repository contains a PyTorch implementation of **MeCSAFNet** (*Multi-encod
 
 - `mecsafnet.py` — Core PyTorch architecture exporting `MeCSAFNet`, along with internal building blocks (`ASAU`, `DecoderBlock`, `up_and_add`, `SpatialAttention`, `ChannelAttention`, `CBAM`, `FPNFuse`, `ConvNeXtDecoderBranch`).
 - `requirements.txt` — Python dependencies (`torch`, `torchvision`, `h5py`, `numpy`, `pyyaml`).
-- `landslide/` — Landslide4Sense experiment package: `data.py` (HDF5 dataset, blacklist, normalisation, augmentation), `losses.py` (`BCEDiceLoss`), `metrics.py` (`SegmentationMetrics`), `engine.py` (config, seeding, model/loss builders, `evaluate`).
+- `landslide/` — Landslide4Sense experiment package: `data.py` (HDF5 dataset, blacklist, train / separated per-split normalisation, flips + spectral-only jitter, pseudo-label targets), `losses.py` (`SegmentationLoss`: OHEM soft-BCE + Dice + Lovász-Softmax, ignore index 255; `BCEDiceLoss` alias), `metrics.py` (`SegmentationMetrics`), `engine.py` (config, seeding, model/loss builders, scale promotion `forward_logits`, AdaBN, `evaluate`, `predict_probs`).
 - `configs/landslide4sense.yaml` — Single experiment config (all hyperparameters).
-- `train.py` / `test.py` — Training (with resume, `best.pt`/`last.pt`) and checkpoint evaluation.
+- `train.py` / `test.py` — Multi-round training (round 0 supervised, rounds 1..R progressive pseudo-label refinement; `--resume` continues the first unfinished round; per round `round_<k>/{best.pt,last.pt,history.csv,pseudo_<split>.npz,done.json}`, plus `summary.json`) and checkpoint evaluation.
 - `notebooks/landslide4sense_colab.ipynb` — Colab entry point (clone, install, download data, train, test).
 - `datasets/` — Local, gitignored dataset storage.
   - `datasets/landslide4senses/` — **Small local sample only** of Landslide4Sense 128×128 multispectral patches (14 bands: Sentinel-2 B1–B12, ALOS PALSAR slope B13, DEM B14) and pixel-wise binary masks (`0` = non-landslide, `1` = landslide).
@@ -66,10 +66,11 @@ Bands are 1-indexed in the dataset docs. Channel indices below are 0-indexed ten
 
 - Load `.h5` files with `h5py` (add `h5py` and `numpy` to `requirements.txt`). Check the dataset keys (e.g. `img` / `mask`) and array layout (HWC vs CHW) instead of guessing, and convert to `[C, H, W]` float32.
 - Masks are binary (`0` = non-landslide, `1` = landslide). Use `num_classes=2` with cross-entropy, or `num_classes=1` with BCE/Dice — state which one is used. Landslide pixels are a small minority, so handle class imbalance explicitly (e.g. weighted loss, Dice/Focal) and document it.
-- Normalization: compute per-band statistics on the **train split only** (or use documented fixed values), store them with the experiment config, and apply the same values to val/test.
+- Normalization: per-band statistics are stored in the run's `norm_stats.json` and every checkpoint. `data.norm_mode: train` = train-split statistics applied to every split (strictly inductive); `per_split` = separated normalisation, each split normalised with its own image statistics (transductive UDA, approved; labels are never read).
 - `blacklist.txt`: excluding listed patches must be a configurable option (default on for training, and log how many were removed).
 - 128×128 patches already meet the divisible-by-128 requirement. Augmentations must keep this shape and apply the same geometric transform to image and mask.
 - Use `val/` for model selection. Report final metrics on `test/` only if test masks exist and are valid.
+- Transductive UDA is approved: unlabelled val/test **images** may be used (separated normalisation, AdaBN, pseudo-labels). Val/test **masks** must never be used for training or pseudo-labels (val masks only for model selection / reporting). No model ensembling.
 
 ### Experiment reproducibility & reporting
 
@@ -88,7 +89,7 @@ Bands are 1-indexed in the dataset docs. Channel indices below are 0-indexed ten
 | Key | Default | Meaning |
 | :-- | :-- | :-- |
 | `seed` | `42` | Seed for Python, NumPy, torch and the DataLoader |
-| `run_name` | `mecsafnet_tiny_l4s` | Run folder under `output_dir` |
+| `run_name` | `mecsafnet_tiny_l4s_uda` | Run folder under `output_dir` |
 | `output_dir` | `/content/drive/MyDrive/mecsafnet_runs` | Where checkpoints and logs go (Drive) |
 | `data.root` | `/content/Landslide4Sense` | Dataset path (searched up to 3 levels for `images/` + `annotations/`) |
 | `data.train_split` / `val_split` / `test_split` | `train` / `val` / `test` | Split folder names (`val` ↔ `validation` both accepted) |
@@ -96,19 +97,26 @@ Bands are 1-indexed in the dataset docs. Channel indices below are 0-indexed ten
 | `data.num_bands` | `14` | Input bands, original order |
 | `data.use_blacklist` | `true` | Drop `blacklist.txt` patches from train only |
 | `data.blacklist_file` | `blacklist.txt` | Relative to the data root |
-| `data.norm_stats_file` | `null` | `null` = compute per-band mean/std on train (after blacklist) |
-| `data.augment` | `true` | Random H/V flips + 90° rotations (train only) |
+| `data.norm_mode` | `per_split` | `train` = train stats for every split; `per_split` = separated normalisation (each split's own image stats) |
+| `data.norm_stats_file` | `null` | `null` = compute per-band mean/std on train (after blacklist); else JSON used as train stats |
+| `data.input_size` | `256` | Scale promotion: patches bilinearly upsampled to this size (multiple of 128), logits area-pooled back to 128; `128` = off |
+| `data.augment` | `true` | Random H/V flips + 90° rotations (train + pseudo-labelled target) |
+| `data.spectral_aug` | `true` | Radiometric jitter on the first `spectral_bands` channels only (needs `augment`) |
+| `data.spectral_bands` | `12` | B1–B12 jittered; slope/DEM untouched |
+| `data.spectral_prob` | `0.8` | Probability of jittering a patch |
+| `data.spectral_gain` / `spectral_shift` / `spectral_noise` | `0.1` / `0.1` / `0.02` | Per-band gain `U(1±g)`, shift `U(±s)`, Gaussian noise std (normalised units) |
 | `data.num_workers` | `2` | DataLoader workers |
 | `model.variant` | `tiny` | ConvNeXt `tiny` / `small` / `base` / `large` |
 | `model.num_classes` | `2` | Output channels (prediction = argmax) |
 | `model.branch_channels` | `[12, 2]` | Branch 1 = `x[:, 0:12]`, branch 2 = `x[:, 12:14]` |
 | `model.rgb_indices` | `[3, 2, 1]` | Branch-1 channels given the pretrained R/G/B stem kernels (B4/B3/B2); `null` = mean kernels only |
 | `model.pretrained` | `true` | ImageNet ConvNeXt weights |
-| `loss.name` | `bce_dice` | Only option currently |
-| `loss.bce_weight` / `dice_weight` | `0.3` / `0.7` | BCE (one-hot sigmoid) + batch soft Dice (sigmoid of the landslide logit) |
+| `model.adabn` | `true` | AdaBN: re-estimate the 11 decoder/FPN BatchNorm stats on each evaluated / pseudo-labelled split's images |
+| `loss.bce_weight` / `dice_weight` / `lovasz_weight` | `0.3` / `0.0` / `0.7` | Soft one-hot sigmoid BCE + batch soft Dice (sigmoid landslide logit) + Lovász-Softmax (baseline run: `0.3` / `0.7` / `0.0`) |
+| `loss.ohem_ratio` | `0.25` | Fraction of hardest valid pixels averaged in BCE; `1.0` = no OHEM |
 | `loss.dice_smooth` | `1.0` | Dice smoothing term |
 | `loss.positive_class` | `1` | Landslide class index |
-| `train.epochs` | `50` | Number of epochs |
+| `train.epochs` | `50` | Number of epochs (round 0) |
 | `train.batch_size` | `16` | Train/val batch size (last partial train batch dropped) |
 | `train.lr` | `1.0e-4` | AdamW peak learning rate |
 | `train.weight_decay` | `1.0e-4` | AdamW weight decay |
@@ -118,6 +126,16 @@ Bands are 1-indexed in the dataset docs. Channel indices below are 0-indexed ten
 | `train.grad_clip` | `1.0` | Max gradient norm; `null` disables |
 | `train.selection_metric` | `landslide_f1` | Val metric that picks `best.pt`, maximised (any `SegmentationMetrics` key, e.g. `landslide_iou`, `miou`; not `loss`) |
 | `train.deterministic` | `false` | cuDNN deterministic mode (slower) |
+| `pseudo.enabled` | `true` | Progressive pseudo-label refinement after round 0 |
+| `pseudo.rounds` | `3` | Refinement rounds |
+| `pseudo.target_splits` | `[val, test]` | Unlabelled splits that receive pseudo-labels (masks never read) |
+| `pseudo.threshold` | `0.7` | Pixel kept if predicted-class softmax prob ≥ threshold, else ignored (255) |
+| `pseudo.soft_labels` | `true` | Soft BCE targets = predicted prob (soft CE); `false` = hard 0/1 |
+| `pseudo.epochs` | `20` | Epochs per refinement round |
+| `pseudo.lr` | `5.0e-5` | Peak lr per refinement round (same warmup / cosine / `min_lr`) |
+| `pseudo.init` | `previous` | `previous` = fine-tune previous round's `best.pt`; `pretrained` = fresh ImageNet init |
+| `pseudo.target_batch_size` | `8` | Target batch forwarded separately (own BN batch stats) each source step |
+| `pseudo.target_weight` | `1.0` | Weight of the target loss |
 
 ## Setup & Verification
 
