@@ -11,7 +11,7 @@ Feature Fusion for Multispectral Semantic Segmentation.", Neurocomputing 2026.
 
 from __future__ import annotations
 
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -179,19 +179,34 @@ class FPNFuse(nn.Module):
 
 
 class ConvNeXtDecoderBranch(nn.Module):
+    """ConvNeXt encoder with a pixel-shuffle decoder.
+
+    Input stem handling:
+    - ``average_input_stem=False``: keep the pretrained 3-channel RGB stem
+      (requires ``in_channels == 3``).
+    - ``average_input_stem=True``: build an ``in_channels`` stem whose kernels
+      are the pretrained RGB kernels averaged over the channel dimension. If
+      ``rgb_indices`` is given, the input channels at those positions (in R, G,
+      B order) instead receive the original pretrained R, G and B kernels.
+    """
+
     def __init__(
         self,
         in_channels: int,
         variant: str,
         average_input_stem: bool,
         filters: int = 32,
+        rgb_indices: Optional[Sequence[int]] = None,
+        pretrained: bool = True,
     ) -> None:
         super().__init__()
-        self.backbone = self._build_convnext(variant)
+        self.backbone = self._build_convnext(variant, pretrained)
         if average_input_stem:
-            self._adapt_input_stem(in_channels)
+            self._adapt_input_stem(in_channels, rgb_indices)
         elif in_channels != 3:
             raise ValueError("The visible branch requires exactly three RGB channels.")
+        elif rgb_indices is not None:
+            raise ValueError("rgb_indices requires average_input_stem=True.")
 
         _, stage2_channels, stage3_channels, stage4_channels = _VARIANT_CHANNELS[
             variant
@@ -203,7 +218,7 @@ class ConvNeXtDecoderBranch(nn.Module):
         self.dec1 = DecoderBlock(stage2_channels + filters, filters * 2)
 
     @staticmethod
-    def _build_convnext(variant: str) -> nn.Module:
+    def _build_convnext(variant: str, pretrained: bool = True) -> nn.Module:
         constructor = getattr(models, f"convnext_{variant}")
         weights_enum = getattr(
             models,
@@ -211,10 +226,22 @@ class ConvNeXtDecoderBranch(nn.Module):
             None,
         )
         if weights_enum is None:
-            return constructor(pretrained=True)
-        return constructor(weights=weights_enum.DEFAULT)
+            return constructor(pretrained=pretrained)
+        return constructor(weights=weights_enum.DEFAULT if pretrained else None)
 
-    def _adapt_input_stem(self, in_channels: int) -> None:
+    def _adapt_input_stem(
+        self,
+        in_channels: int,
+        rgb_indices: Optional[Sequence[int]] = None,
+    ) -> None:
+        if rgb_indices is not None:
+            rgb_indices = [int(index) for index in rgb_indices]
+            if len(rgb_indices) != 3 or len(set(rgb_indices)) != 3:
+                raise ValueError("rgb_indices must contain three distinct indices (R, G, B).")
+            if any(not 0 <= index < in_channels for index in rgb_indices):
+                raise ValueError(
+                    f"rgb_indices {rgb_indices} out of range for {in_channels} channels."
+                )
         stem = self.backbone.features[0]
         old_conv: nn.Conv2d = stem[0]
         new_conv = nn.Conv2d(
@@ -231,6 +258,9 @@ class ConvNeXtDecoderBranch(nn.Module):
         with torch.no_grad():
             mean_rgb = old_conv.weight.mean(dim=1, keepdim=True)
             new_conv.weight.copy_(mean_rgb.repeat(1, in_channels, 1, 1))
+            if rgb_indices is not None:
+                for rgb_channel, index in enumerate(rgb_indices):
+                    new_conv.weight[:, index].copy_(old_conv.weight[:, rgb_channel])
             if old_conv.bias is not None:
                 new_conv.bias.copy_(old_conv.bias)
         stem[0] = new_conv
@@ -252,18 +282,53 @@ class ConvNeXtDecoderBranch(nn.Module):
 
 
 class MeCSAFNet(nn.Module):
+    """Two-branch MeCSAFNet.
+
+    Default mode (``branch_channels=None``): ``in_channels`` must be 4-6; the
+    first three channels are RGB (pretrained stem kept as-is) and the remaining
+    1-3 channels feed the second branch (mean-RGB stem).
+
+    Custom split mode: ``branch_channels=(c1, c2)`` with ``c1 + c2 ==
+    in_channels``. ``x[:, :c1]`` feeds the first branch and ``x[:, c1:]`` the
+    second. A branch with ``c1 == 3`` and no ``rgb_indices`` keeps the
+    pretrained RGB stem; otherwise its stem uses mean-RGB kernels, with
+    ``rgb_indices`` (positions within branch 1, in R, G, B order) receiving the
+    original R, G, B kernels. The second branch always uses mean-RGB kernels.
+    Each ConvNeXt stem is followed by LayerNorm, so the stem output scale is
+    normalised regardless of the channel count.
+    """
+
     def __init__(
         self,
         in_channels: int,
         num_classes: int,
         variant: str = "base",
+        branch_channels: Optional[Sequence[int]] = None,
+        rgb_indices: Optional[Sequence[int]] = None,
+        pretrained: bool = True,
     ) -> None:
         super().__init__()
-        if not 4 <= in_channels <= 6:
-            raise ValueError(
-                "MeCSAFNet expects 4 to 6 channels: RGB first, followed by "
-                "one to three non-visible or derived bands."
-            )
+        if branch_channels is None:
+            if not 4 <= in_channels <= 6:
+                raise ValueError(
+                    "MeCSAFNet expects 4 to 6 channels: RGB first, followed by "
+                    "one to three non-visible or derived bands."
+                )
+            if rgb_indices is not None:
+                raise ValueError("rgb_indices requires branch_channels to be set.")
+            first_channels, second_channels = 3, in_channels - 3
+            average_first_stem = False
+        else:
+            branch_channels = tuple(int(channels) for channels in branch_channels)
+            if len(branch_channels) != 2 or min(branch_channels) < 1:
+                raise ValueError("branch_channels must be two positive integers.")
+            if sum(branch_channels) != in_channels:
+                raise ValueError(
+                    f"branch_channels {branch_channels} must sum to in_channels "
+                    f"({in_channels})."
+                )
+            first_channels, second_channels = branch_channels
+            average_first_stem = not (first_channels == 3 and rgb_indices is None)
         if num_classes < 1:
             raise ValueError("num_classes must be at least 1.")
         if not isinstance(variant, str):
@@ -278,17 +343,20 @@ class MeCSAFNet(nn.Module):
         self.in_channels = in_channels
         self.num_classes = num_classes
         self.variant = variant
-        non_visible_channels = in_channels - 3
+        self.branch_channels = (first_channels, second_channels)
 
         self.visible_branch = ConvNeXtDecoderBranch(
-            in_channels=3,
+            in_channels=first_channels,
             variant=variant,
-            average_input_stem=False,
+            average_input_stem=average_first_stem,
+            rgb_indices=rgb_indices,
+            pretrained=pretrained,
         )
         self.non_visible_branch = ConvNeXtDecoderBranch(
-            in_channels=non_visible_channels,
+            in_channels=second_channels,
             variant=variant,
             average_input_stem=True,
+            pretrained=pretrained,
         )
         self.fpn = FPNFuse((32, 64, 128, 256), 32)
         self.segmentation_head = nn.Conv2d(
@@ -312,8 +380,9 @@ class MeCSAFNet(nn.Module):
                 f"received {height}x{width}."
             )
 
-        visible = x[:, :3]
-        non_visible = x[:, 3:]
+        split = self.branch_channels[0]
+        visible = x[:, :split]
+        non_visible = x[:, split:]
         visible_features = self.visible_branch(visible)
         non_visible_features = self.non_visible_branch(non_visible)
         fused_features = [

@@ -1,0 +1,43 @@
+seed: 42
+run_name: mecsafnet_tiny_l4s
+output_dir: /content/drive/MyDrive/mecsafnet_runs   # run dir = output_dir/run_name
+
+data:
+  root: /content/Landslide4Sense   # searched up to 3 levels for images/ + annotations/
+  train_split: train
+  val_split: val
+  test_split: test
+  image_key: img
+  mask_key: mask
+  num_bands: 14                    # B1-B12 Sentinel-2, B13 slope, B14 DEM (order kept)
+  use_blacklist: true              # applied to the train split only
+  blacklist_file: blacklist.txt    # relative to data root
+  norm_stats_file: null            # null -> compute on train (after blacklist), save to run dir
+  augment: true                    # random H/V flips + 90-degree rotations (train only)
+  num_workers: 2
+
+model:
+  variant: tiny
+  num_classes: 2
+  branch_channels: [12, 2]         # x[:, 0:12] -> branch 1, x[:, 12:14] -> branch 2
+  rgb_indices: [3, 2, 1]           # B4/B3/B2 get pretrained R/G/B stem kernels; null = mean only
+  pretrained: true
+
+loss:
+  name: bce_dice                   # 0.3 * BCE(one-hot sigmoid) + 0.7 * batch Dice(sigmoid landslide)
+  bce_weight: 0.3
+  dice_weight: 0.7
+  dice_smooth: 1.0
+  positive_class: 1
+
+train:
+  epochs: 50
+  batch_size: 16
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  warmup_epochs: 2
+  min_lr: 1.0e-6
+  amp: true
+  grad_clip: 1.0                   # null to disable
+  selection_metric: landslide_f1   # best.pt = max of this on val
+  deterministic: false

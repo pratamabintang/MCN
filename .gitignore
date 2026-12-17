@@ -7,6 +7,8 @@ data/
 *.tiff
 *.npy
 *.npz
+*.zip
+sample_data/
 
 # Model checkpoints, weights, and experiment outputs
 checkpoints/

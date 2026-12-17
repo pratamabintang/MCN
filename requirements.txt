@@ -1,2 +1,5 @@
 torch
 torchvision
+h5py
+numpy
+pyyaml
